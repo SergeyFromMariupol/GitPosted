@@ -2575,6 +2575,10 @@ final class PostedBot
         if ($state === 'await_schedule') {
             $postId = (int) ($data['post_id'] ?? 0);
             try {
+                if (preg_match('/[,;\r\n]/u', trim($text)) === 1) {
+                    $this->previewScheduleList($userId, $data, $text);
+                    return;
+                }
                 $scheduledAt = $this->parseScheduleForDate($userId,$text,(string)($data['date']??$this->todayForUser($userId)));
             } catch (InvalidArgumentException $exception) {
                 $this->telegram->sendMessage($userId, $exception->getMessage());
@@ -4225,6 +4229,7 @@ final class PostedBot
         $text="🕔 ОТЛОЖИТЬ ПОСТ\n\nНа ".$this->humanDate($date).' '.$status
             .".\n\nОтправьте дату и время публикации в вашем часовом поясе: сначала дата, затем время.\n\nНапример:\n"
             .$this->scheduleInputExamples($userId,$date,"\n")
+            ."\n\nНесколько дат с временем можно отправить одним сообщением: каждую с новой строки или через запятую. Перед сохранением покажу список для подтверждения."
             ."\n\nМожно отправить только время для выбранной даты: 18:30, 18 30 или 1830.\n"
             .($showTimes?'Выберите время ниже или введите дату и время вручную.':'Нажмите на дату, чтобы выбрать время кнопкой.');
         $menuId=$this->sendOrEditMessage($userId,$text,[
@@ -9914,6 +9919,36 @@ final class PostedBot
         return $post;
     }
 
+    private function previewScheduleList(int $userId, array $data, string $text): void
+    {
+        // Validate the entire input before changing the workflow or any posts.
+        $dates = PostedPublicationPlan::dates($text, $this->userTimezoneObject($userId), $this->storageTimezone());
+        $postId = (int)($data['post_id'] ?? 0);
+        $source = $this->publicationPlanSource($userId, $postId);
+        if (!$source || (string)$source['status'] !== 'draft' || (int)$source['author_id'] !== $userId) {
+            throw new InvalidArgumentException('Черновик недоступен для создания серии или нет права планирования.');
+        }
+        $plan = [
+            'post_id'=>$postId, 'source_status'=>'draft',
+            'token'=>bin2hex(random_bytes(6)), 'mode'=>'preview', 'page'=>0,
+            'default_pin'=>(int)($source['pin_after_publish'] ?? 0),
+            'default_delete'=>$this->normalizeTelegramDeleteTimerMinutes((int)($source['delete_after_minutes'] ?? 0)),
+            'calendar_time'=>'18:30',
+            'calendar_month'=>(new DateTimeImmutable('now', $this->userTimezoneObject($userId)))->format('Ym'),
+        ];
+        $plan['slots'] = $this->publicationPlanSlots($dates, $plan);
+        $plan = $this->syncPublicationPlanCalendar($userId, $plan);
+        // A late message must not replace a newer menu or another draft's input.
+        $stmt = $this->pdo->prepare(
+            "UPDATE posted_users SET state='await_publication_plan',state_data=:data
+             WHERE telegram_id=:user AND is_active=1 AND state='await_schedule' AND state_data <=> CAST(:observed AS JSON)"
+        );
+        $stmt->execute(['data'=>$this->encodeJson($plan), 'user'=>$userId,
+            'observed'=>$this->encodeJson($data)]);
+        if ($stmt->rowCount() !== 1) throw new InvalidArgumentException('Меню изменилось. Отправьте список в актуальном меню планирования.');
+        $this->showPublicationPlan($userId, $plan);
+    }
+
     private function savePublicationPlan(int $userId, array $plan): array
     {
         $plan = $this->syncPublicationPlanCalendar($userId, $plan);
@@ -10174,7 +10209,7 @@ final class PostedBot
             $text.="Отправьте три строки:\n1. Дата и время первого выхода\n2. Последняя дата периода включительно\n3. Шаг в календарных днях\n\nНапример:\n".$example." 18:30\n".(new DateTimeImmutable('+2 months',$this->userTimezoneObject($userId)))->format('d.m.Y')."\n2\n\nМаксимум 366 выходов; прошедшее время не допускается.";
         } elseif ($mode === 'list') {
             $example=(new DateTimeImmutable('tomorrow',$this->userTimezoneObject($userId)))->format('d.m.Y');
-            $text.="Отправьте даты с временем, каждую с новой строки:\n".$example." 10:00\n".$example." 18:30\n\nМаксимум 366 выходов. Все даты и время — в вашем часовом поясе.";
+            $text.="Отправьте даты с временем, каждую с новой строки или через запятую:\n".$example." 10:00\n".$example." 18:30\n\nМаксимум 366 выходов. Все даты и время — в вашем часовом поясе.";
         } elseif ($mode === 'calendar_time') {
             $text.='Отправьте общее время: ЧЧ:ММ, например 18:30. Это изменит время всех выбранных экземпляров и задаст время для новых дат. Закреп и удаление сохранятся. Позже время каждого экземпляра можно изменить отдельно.';
             $keyboard[]=[$button('← К календарю','calendar')];
